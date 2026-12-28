@@ -677,6 +677,7 @@ function extractBlingError(data: unknown) {
 
   const genericMessages = new Set([
     "não foi possível salvar a nota de serviço",
+    "não foi possível emitir a nota de serviço",
     "o bling recusou a requisição.",
     "bad request",
   ]);
@@ -690,6 +691,21 @@ function extractBlingError(data: unknown) {
   ]
     .filter(Boolean)
     .join(" | ");
+
+  // O motivo real costuma vir em error.description / error.fields (rejeicao
+  // da prefeitura); so a mensagem de topo ("Não foi possível emitir...") nao diz nada.
+  const errorDetails = Array.from(
+    new Set(
+      flattenItems(nestedError).filter(
+        (item) => item && item.toLowerCase() !== normalizedBase
+      )
+    )
+  ).join(" | ");
+
+  if (baseMessage && errorDetails) {
+    const combined = `${baseMessage} | ${errorDetails}`;
+    return combined.length > 900 ? `${combined.slice(0, 897)}...` : combined;
+  }
 
   if (baseMessage && !genericMessages.has(normalizedBase)) {
     return baseMessage;
@@ -772,6 +788,7 @@ async function blingRequest(
     const genericMessages = new Set([
       "",
       "Não foi possível salvar a nota de serviço",
+      "Não foi possível emitir a Nota de Serviço",
       "O Bling recusou a requisição.",
     ]);
     const textFallback =

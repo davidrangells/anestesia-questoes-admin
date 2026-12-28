@@ -326,7 +326,7 @@ export async function issueAndSendForUser(
     message = error instanceof Error ? error.message : "Falha ao enviar a nota.";
     await applyInvoicePatches(
       uid,
-      new Map([[invoiceId, { nfseCheckedAt: new Date(), nfseError: message.slice(0, 300) }]])
+      new Map([[invoiceId, { nfseCheckedAt: new Date(), nfseError: message.slice(0, 900) }]])
     );
   }
 
