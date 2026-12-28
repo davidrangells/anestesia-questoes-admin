@@ -47,14 +47,31 @@ export function invoiceNfseStatus(invoice: InvoiceRecord): InvoiceNfseStatus {
 
 /** Nota do Bling que ainda precisa de acompanhamento. */
 export function isOpenInvoice(invoice: InvoiceRecord) {
-  return isBlingInvoice(invoice) && !FINAL_STATUSES.has(invoiceNfseStatus(invoice));
+  if (!isBlingInvoice(invoice)) return false;
+  const status = invoiceNfseStatus(invoice);
+  // "Nao encontrada" so e definitivo quando o Bling respondeu 404. Sem isso a
+  // nota apenas nao tinha o id gravado e precisa ser consultada de novo.
+  if (status === "nao_encontrada") {
+    return pickString(invoice.nfseSituacaoRaw) !== "404" && /^\d+$/.test(invoiceBlingId(invoice));
+  }
+  return !FINAL_STATUSES.has(status);
 }
 
-function invoiceBlingId(invoice: InvoiceRecord) {
-  return pickString(invoice.providerId) || pickString(invoice.id);
+/**
+ * Id da nota no Bling. Notas geradas antes da correcao nao tinham providerId
+ * (o id numerico era descartado), entao recuperamos da resposta gravada.
+ */
+export function invoiceBlingId(invoice: InvoiceRecord) {
+  const direct = pickString(invoice.providerId);
+  if (direct) return direct;
+  const raw = invoice.rawResponse as { data?: { id?: unknown } } | undefined;
+  const rawId = raw?.data?.id;
+  if (typeof rawId === "number" && Number.isFinite(rawId)) return String(rawId);
+  if (typeof rawId === "string" && rawId.trim()) return rawId.trim();
+  return pickString(invoice.id);
 }
 
-function snapshotPatch(snapshot: BlingNfseSnapshot, now: Date): InvoiceRecord {
+export function snapshotPatch(snapshot: BlingNfseSnapshot, now: Date): InvoiceRecord {
   return {
     nfseStatus: snapshot.nfseStatus,
     nfseSituacaoRaw: snapshot.nfseSituacaoRaw,
@@ -70,7 +87,7 @@ function snapshotPatch(snapshot: BlingNfseSnapshot, now: Date): InvoiceRecord {
 }
 
 /** Aplica os patches por id de nota, relendo o documento para nao perder escritas concorrentes. */
-async function applyInvoicePatches(uid: string, patches: Map<string, InvoiceRecord>) {
+export async function applyInvoicePatches(uid: string, patches: Map<string, InvoiceRecord>) {
   if (patches.size === 0) return [] as InvoiceRecord[];
   const ref = adminDb.collection("billing_records").doc(uid);
 

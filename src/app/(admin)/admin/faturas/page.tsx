@@ -99,6 +99,10 @@ export default function FaturasPage() {
       title="Faturas"
       subtitle="Acompanhe os registros financeiros e acesse o detalhe de cobrança por aluno."
       actions={
+        <div className="flex w-full flex-col gap-3 md:w-auto md:flex-row md:items-center">
+        <Link href="/admin/faturas/emissao" className={buttonStyles({ variant: "primary" })}>
+          Emitir notas em lote
+        </Link>
         <div className="relative w-full md:w-[340px]">
           <span className="pointer-events-none absolute left-4 top-1/2 -translate-y-1/2 text-slate-400">
             ⌕
@@ -109,6 +113,7 @@ export default function FaturasPage() {
             placeholder="Filtrar faturas..."
             className="w-full rounded-2xl border border-slate-200 bg-white px-11 py-3 text-sm outline-none transition focus:border-blue-200 focus:ring-2 focus:ring-blue-200"
           />
+        </div>
         </div>
       }
     >

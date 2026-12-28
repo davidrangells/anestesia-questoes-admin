@@ -33,6 +33,8 @@ type BlingInvoiceInput = {
   amountOverride?: number | null;
   /** Data de emissao desejada (YYYY-MM-DD, Brasilia). Padrao: hoje. */
   issueDate?: string | null;
+  /** Texto somado a descricao do servico (ex.: "Venda realizada em 27/11/2026"). */
+  descriptionSuffix?: string | null;
 };
 
 type BlingInvoiceResult = {
@@ -54,6 +56,12 @@ const DEFAULT_CALLBACK_PATH = "/api/admin/configuracoes/bling/oauth/callback";
 
 function pickString(value: unknown) {
   return typeof value === "string" ? value.trim() : "";
+}
+
+/** Identificador que pode chegar como numero (id do Bling) ou texto. */
+function pickId(value: unknown) {
+  if (typeof value === "number" && Number.isFinite(value)) return String(value);
+  return pickString(value);
 }
 
 function pickNumber(value: unknown) {
@@ -1071,7 +1079,9 @@ function buildInvoicePayload(
     servicos: [
       {
         codigo: settings.serviceCode || settings.serviceListItem || "1",
-        descricao: serviceTitle,
+        descricao: pickString(input.descriptionSuffix)
+          ? `${serviceTitle} - ${pickString(input.descriptionSuffix)}`
+          : serviceTitle,
         valor: total,
       },
     ],
@@ -1097,8 +1107,10 @@ function extractInvoiceMeta(data: unknown, total: number | null, fallbackService
     (typeof obj.retorno === "object" && obj.retorno !== null ? (obj.retorno as RecordData) : null) ||
     obj;
 
+  // O Bling devolve o id como numero; pickString o descartava e a nota
+  // ficava sem vinculo para consulta e envio.
   const providerId =
-    pickString(nested.id) ||
+    pickId(nested.id) ||
     pickString(nested.codigo) ||
     pickString(nested.numeroRecibo) ||
     null;
@@ -1209,6 +1221,23 @@ export function mapBlingNfseSituacao(value: unknown): { status: NfseStatus; raw:
   return { status: "desconhecido", raw };
 }
 
+function snapshotFromBlingResponse(response: unknown): BlingNfseSnapshot {
+  const root = (response && typeof response === "object" ? response : {}) as RecordData;
+  const data = (root.data && typeof root.data === "object" ? root.data : root) as RecordData;
+  const { status, raw } = mapBlingNfseSituacao(data.situacao ?? data.status);
+  const number = pickString(data.numero) || null;
+
+  return {
+    // Numero de NFS-e preenchido e sinal forte de autorizacao mesmo se o
+    // codigo de situacao vier num formato que ainda nao conhecemos.
+    nfseStatus: status === "desconhecido" && number ? "autorizada" : status,
+    nfseSituacaoRaw: raw,
+    nfseNumber: number,
+    nfseLink: pickString(data.link) || pickString(data.linkPDF) || pickString(data.url) || null,
+    nfseIssueDate: pickString(data.dataEmissao) || null,
+  };
+}
+
 /**
  * Devolve uma funcao que consulta a situacao de uma nota no Bling. As
  * configuracoes (e o token renovado) sao compartilhadas entre as chamadas,
@@ -1253,21 +1282,68 @@ export async function createBlingNfseStatusReader() {
       throw error;
     }
 
-    const root = (response && typeof response === "object" ? response : {}) as RecordData;
-    const data = (
-      root.data && typeof root.data === "object" ? root.data : root
-    ) as RecordData;
-    const { status, raw } = mapBlingNfseSituacao(data.situacao ?? data.status);
-    const number = pickString(data.numero) || null;
-
-    return {
-      // Numero de NFS-e preenchido e sinal forte de autorizacao mesmo se o
-      // codigo de situacao vier num formato que ainda nao conhecemos.
-      nfseStatus: status === "desconhecido" && number ? "autorizada" : status,
-      nfseSituacaoRaw: raw,
-      nfseNumber: number,
-      nfseLink: pickString(data.link) || pickString(data.linkPDF) || pickString(data.url) || null,
-      nfseIssueDate: pickString(data.dataEmissao) || null,
-    };
+    return snapshotFromBlingResponse(response);
   };
+}
+
+/**
+ * Devolve uma funcao que transmite uma nota ja criada no Bling para a
+ * prefeitura / ambiente nacional (POST {nfse}/{id}/enviar) e le a situacao
+ * resultante. Rejeicao da prefeitura chega como erro, com a mensagem do Bling.
+ */
+export async function createBlingNfseSender() {
+  const settings = await readSettingsDoc();
+  if (!settings.enabled) {
+    throw new Error("A integração com o Bling está desativada em Configurações.");
+  }
+  if (!settings.nfseEndpointPath) {
+    throw new Error("Configure o endpoint de NFS-e do Bling em Configurações.");
+  }
+  const basePath = settings.nfseEndpointPath.replace(/\/+$/, "");
+
+  return async function sendNfse(providerId: string): Promise<BlingNfseSnapshot> {
+    const id = pickId(providerId);
+    if (!/^\d+$/.test(id)) {
+      throw new Error("Nota sem id do Bling: não é possível enviar.");
+    }
+
+    const response = await blingRequest(settings, `${basePath}/${id}/enviar`, { method: "POST" });
+    const sent = snapshotFromBlingResponse(response);
+    if (sent.nfseStatus === "autorizada") return sent;
+
+    // A autorizacao pode levar alguns segundos; uma releitura evita marcar
+    // como pendente uma nota que ja foi aceita.
+    await new Promise((resolve) => setTimeout(resolve, 2000));
+    try {
+      return snapshotFromBlingResponse(
+        await blingRequest(settings, `${basePath}/${id}`, { method: "GET" })
+      );
+    } catch {
+      return sent;
+    }
+  };
+}
+
+/** O que falta no cadastro para a nota ser aceita pelo Bling. */
+export function describeInvoiceReadiness(profile: RecordData, user: RecordData, entitlement: RecordData) {
+  const address = getAddressSource(profile, user, entitlement);
+  const missing: string[] = [];
+  if (!address.street) missing.push("rua");
+  if (!address.city) missing.push("cidade");
+  if (!address.state) missing.push("estado");
+  if (onlyDigits(address.zipCode).length !== 8) missing.push("CEP");
+
+  const documentDigits = onlyDigits(
+    pickString(profile.document) || pickString(user.document) || pickString(entitlement.document)
+  );
+  if (documentDigits.length !== 11 && documentDigits.length !== 14) missing.push("CPF/CNPJ");
+
+  const phone = pickFirstValidPhone(
+    pickString(profile.phone),
+    pickString(profile.cellphone),
+    pickString(user.phone)
+  );
+  if (!phone) missing.push("telefone");
+
+  return { missing, addressMissing: missing.some((item) => ["rua", "cidade", "estado", "CEP"].includes(item)) };
 }
