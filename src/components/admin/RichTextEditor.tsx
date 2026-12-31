@@ -1,12 +1,14 @@
 "use client";
 
-import { useEffect, useCallback } from "react";
-import { useEditor, EditorContent } from "@tiptap/react";
+import { useEffect, useCallback, useRef } from "react";
+import { useEditor, useEditorState, EditorContent } from "@tiptap/react";
 import StarterKit from "@tiptap/starter-kit";
 import Link from "@tiptap/extension-link";
 import Image from "@tiptap/extension-image";
 import TextAlign from "@tiptap/extension-text-align";
 import Placeholder from "@tiptap/extension-placeholder";
+import { TableKit } from "@tiptap/extension-table";
+import { ToneMark, toneOf, type Tone } from "./toneMark";
 import { cn } from "@/lib/cn";
 
 // ─── tipos ──────────────────────────────────────────────────────────────────
@@ -29,6 +31,7 @@ export type RichTextEditorProps = {
  * Limpa o HTML colado preservando apenas formatação semântica:
  * bold, italic, headings, listas, links e imagens.
  * Remove cores, fundos, classes e espaços desnecessários.
+ * Exceção: os spans de destaque/alerta do próprio comentário são mantidos.
  */
 function sanitizePastedHtml(html: string): string {
   const parser = new DOMParser();
@@ -38,6 +41,7 @@ function sanitizePastedHtml(html: string): string {
   const unwrapTags = ["font", "span", "div", "section", "article", "header", "footer", "nav", "aside"];
   unwrapTags.forEach((tag) => {
     doc.querySelectorAll(tag).forEach((el) => {
+      if (tag === "span" && toneOf(el)) return;
       // Só desembrulha span/font — divs estruturais convertem para <p>
       const isBLock = tag === "div" || tag === "section" || tag === "article";
       if (isBLock) {
@@ -73,7 +77,9 @@ function sanitizePastedHtml(html: string): string {
     }
 
     // Remover class, color, bgcolor, data-* de tudo
+    const tone = tag === "span" ? toneOf(el) : null;
     el.removeAttribute("class");
+    if (tone) el.setAttribute("class", tone);
     el.removeAttribute("color");
     el.removeAttribute("bgcolor");
     el.removeAttribute("face");
@@ -286,7 +292,10 @@ export function RichTextEditor({
   onPendingImageHandled,
   imageAlt,
 }: RichTextEditorProps) {
+  const lastEmitted = useRef<string | null>(null);
   const editor = useEditor({
+    // Mesmo comportamento que a produção já tem no Next; sem isto o editor quebra em `next dev`.
+    immediatelyRender: false,
     extensions: [
       StarterKit.configure({
         heading: { levels: [2, 3] },
@@ -297,13 +306,17 @@ export function RichTextEditor({
       }),
       Image.configure({ allowBase64: false }),
       TextAlign.configure({ types: ["heading", "paragraph"] }),
+      TableKit.configure({ table: { resizable: false } }),
+      ToneMark,
       Placeholder.configure({
         placeholder: placeholder ?? "Digite aqui...",
       }),
     ],
     content: typeof window !== "undefined" ? normalizeStoredHtml(value) : value,
     onUpdate({ editor }) {
-      onChange(editor.getHTML());
+      const html = editor.getHTML();
+      lastEmitted.current = html;
+      onChange(html);
     },
     editorProps: {
       // ── Sanitiza HTML colado (Google Docs, Word, ChatGPT, etc.) ──
@@ -333,6 +346,15 @@ export function RichTextEditor({
           "[&_p]:mb-2 [&_p]:leading-relaxed",
           // Parágrafo vazio: altura mínima mas não excessiva
           "[&_p:empty]:mb-1 [&_p:empty]:min-h-0",
+          // Tabela
+          "[&_table]:my-3 [&_table]:w-full [&_table]:border-collapse",
+          "[&_th]:border [&_th]:border-slate-300 [&_th]:bg-slate-200 [&_th]:px-3 [&_th]:py-2 [&_th]:text-left [&_th]:align-top [&_th]:font-bold",
+          "[&_td]:border [&_td]:border-slate-300 [&_td]:px-3 [&_td]:py-2 [&_td]:align-top",
+          "dark:[&_th]:border-slate-700 dark:[&_th]:bg-slate-800 dark:[&_td]:border-slate-700",
+          "[&_th_p]:!m-0 [&_td_p]:!m-0 [&_.selectedCell]:bg-blue-100 dark:[&_.selectedCell]:bg-blue-950",
+          // Cores do comentário (mesmos tons do site do aluno)
+          "[&_.destaque]:font-semibold [&_.destaque]:text-blue-700 dark:[&_.destaque]:text-blue-300",
+          "[&_.alerta]:font-semibold [&_.alerta]:text-amber-700 dark:[&_.alerta]:text-amber-300",
           // Links e imagens
           "[&_a]:text-blue-700 [&_a]:underline dark:[&_a]:text-blue-400",
           "[&_img]:max-h-[240px] [&_img]:rounded-xl [&_img]:border [&_img]:bg-white [&_img]:object-contain [&_img]:p-1",
@@ -344,6 +366,10 @@ export function RichTextEditor({
   // Sincroniza valor externo → editor (normaliza para remover espaços excessivos já salvos)
   useEffect(() => {
     if (!editor) return;
+    // O valor que voltou é o que o próprio editor acabou de emitir. Recarregar aqui jogava o cursor
+    // para o fim a cada tecla quando o texto terminava em lista (parágrafo vazio final é removido).
+    if (value === lastEmitted.current) return;
+    lastEmitted.current = null;
     const clean = normalizeStoredHtml(value);
     const current = editor.getHTML();
     if (current !== clean) {
@@ -367,7 +393,23 @@ export function RichTextEditor({
     editor?.chain().focus().setLink({ href: url.trim() }).run();
   }, [editor]);
 
+  // A barra precisa reagir à posição do cursor, não só à digitação.
+  const cursor = useEditorState({
+    editor,
+    selector: ({ editor: current }) => ({
+      inTable: current?.isActive("table") ?? false,
+      destaque: current?.isActive("tone", { tone: "destaque" }) ?? false,
+      alerta: current?.isActive("tone", { tone: "alerta" }) ?? false,
+    }),
+  });
+
   if (!editor) return null;
+
+  const toggleTone = (tone: Tone) => {
+    const chain = editor.chain().focus();
+    if (cursor?.[tone]) chain.unsetMark("tone", { extendEmptyMarkRange: true }).run();
+    else chain.setMark("tone", { tone }).run();
+  };
 
   const canUndo = editor.can().undo();
   const canRedo = editor.can().redo();
@@ -435,6 +477,12 @@ export function RichTextEditor({
         >
           <em>I</em>
         </ToolbarButton>
+        <ToolbarButton onClick={() => toggleTone("destaque")} active={cursor?.destaque} title="Cor: conceito-chave">
+          <span className="text-blue-600 dark:text-blue-400">Destaque</span>
+        </ToolbarButton>
+        <ToolbarButton onClick={() => toggleTone("alerta")} active={cursor?.alerta} title="Cor: risco ou contraindicação">
+          <span className="text-amber-600 dark:text-amber-400">Alerta</span>
+        </ToolbarButton>
 
         <Divider />
 
@@ -485,6 +533,36 @@ export function RichTextEditor({
         >
           1. Lista
         </ToolbarButton>
+
+        <Divider />
+
+        {/* Tabela */}
+        {cursor?.inTable ? (
+          <>
+            <ToolbarButton onClick={() => editor.chain().focus().addRowAfter().run()} title="Adicionar linha abaixo">
+              + Linha
+            </ToolbarButton>
+            <ToolbarButton onClick={() => editor.chain().focus().addColumnAfter().run()} title="Adicionar coluna à direita">
+              + Coluna
+            </ToolbarButton>
+            <ToolbarButton onClick={() => editor.chain().focus().deleteRow().run()} title="Excluir linha">
+              − Linha
+            </ToolbarButton>
+            <ToolbarButton onClick={() => editor.chain().focus().deleteColumn().run()} title="Excluir coluna">
+              − Coluna
+            </ToolbarButton>
+            <ToolbarButton onClick={() => editor.chain().focus().deleteTable().run()} title="Excluir tabela">
+              Excluir tabela
+            </ToolbarButton>
+          </>
+        ) : (
+          <ToolbarButton
+            onClick={() => editor.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run()}
+            title="Inserir tabela"
+          >
+            Tabela
+          </ToolbarButton>
+        )}
 
         <Divider />
 
